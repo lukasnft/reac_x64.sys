@@ -1,0 +1,6 @@
+{
+  "name": "Remix Roland REAC ASIO Studio v2",
+  "description": "User-space Windows 10/11 ASIO driver architecture, Control Panel, Layer-2 0x8819 Wire Dissector, and .pcap Replay Lab for Roland M-5000C and S-1608/S-0816 digital snakes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
