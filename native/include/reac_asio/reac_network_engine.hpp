@@ -54,6 +54,7 @@ public:
     const WpcapApi& PcapApi() const noexcept { return wpcap_; }
 
 private:
+    PcapHandle* OpenPcapForDevice(const std::string& dev_name, bool allow_promisc_fallback, std::string* err_out);
     void NetworkThreadProc();
     void ReplayThreadProc();
     void ProcessIncomingPacket(const uint8_t* data, uint32_t caplen, int64_t now_ns);
@@ -89,6 +90,7 @@ private:
     uint64_t frames_since_heartbeat_ = 0;
     uint64_t frames_since_master_ = 0;
     uint32_t join_burst_remaining_ = 0;
+    int64_t last_pace_code_ns_ = 0;
 
     // Cadence-based sample rate estimation
     int64_t cadence_window_start_ns_ = 0;

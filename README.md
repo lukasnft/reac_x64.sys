@@ -26,14 +26,15 @@ Designed for **Roland M-5000C** (REAC Master) consoles and **S-1608 / S-0816 / S
 ## Building on Windows 10/11 (Visual Studio 2022 x64)
 
 ### Prerequisites
-1. **Visual Studio 2022** (Desktop development with C++ + CMake)
+1. **Visual Studio 2022** (**Desktop development with C++** workload, including **C++ CMake tools for Windows** — or standalone [CMake](https://cmake.org) on `PATH`).
 2. **Npcap** runtime installed on the target audio PC ([npcap.com](https://npcap.com)) — WinPcap API-compatible mode optional (we dynamically resolve `System32\Npcap\wpcap.dll` directly).
 
 ### Build & Unit Test
+`scripts\build.bat` automatically locates Visual Studio 2022's bundled `cmake.exe`:
 ```bat
 scripts\build.bat
 ```
-Or manually with CMake:
+Or run manually from **x64 Native Tools Command Prompt for VS 2022** (or **Developer Command Prompt for VS 2022**, where `cmake` is on `PATH`):
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release

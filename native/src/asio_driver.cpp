@@ -241,7 +241,8 @@ ASIOError ReacAsioDriver::createBuffers(
         ActiveChannel ch;
         ch.is_input = (bufferInfos[i].isInput != ASIOFalse);
         ch.channel_num = bufferInfos[i].channelNum;
-        if (ch.channel_num < 0 || ch.channel_num >= kNumInputChannels) {
+        const long max_ch = ch.is_input ? kNumInputChannels : kNumOutputChannels;
+        if (ch.channel_num < 0 || ch.channel_num >= max_ch) {
             active_channels_.clear();
             return ASE_InvalidParameter;
         }
@@ -276,6 +277,7 @@ ASIOError ReacAsioDriver::start() {
 
     config_ = LoadDriverConfig();
     config_.buffer_size = static_cast<uint32_t>(buffer_size_);
+    config_.preferred_rate = static_cast<uint32_t>(std::llround(sample_rate_));
     sample_position_.store(0, std::memory_order_release);
     double_buffer_index_ = 0;
     rx_leftover_pos_ = kSamplesPerPacket;

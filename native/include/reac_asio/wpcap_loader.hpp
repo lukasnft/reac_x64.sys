@@ -54,6 +54,8 @@ struct NetworkAdapterInfo {
     bool has_mac = false;
     bool is_loopback = false;
     bool is_wireless = false;
+    bool is_up = false;
+    bool is_ethernet = false;
 };
 
 class WpcapApi {

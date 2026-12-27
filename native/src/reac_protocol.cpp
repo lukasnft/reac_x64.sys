@@ -53,10 +53,16 @@ DecodedFrameMeta ParseFrameHeader(std::span<const uint8_t> raw_packet) noexcept 
         return meta;
     }
 
-    // Handle optional 2-byte Ethernet FCS capture residue (e.g. 1494 B instead of 1492 B)
+    // Handle optional 2-byte or 4-byte Ethernet FCS capture residue (e.g. 1494 B or 1496 B instead of 1492 B)
     size_t clean_len = payload_len;
-    if ((clean_len - kFrameOverhead) % kBytesPerChannel == 2) {
+    const size_t rem = (clean_len - kFrameOverhead) % kBytesPerChannel;
+    if (rem == 2) {
         clean_len -= 2;
+    } else if (rem == 4 && clean_len >= kFrameOverhead + 2 * kBytesPerChannel + 4) {
+        const size_t candidate_end = l2_off + (clean_len - 4) - kEndMarkerLen;
+        if (raw_packet[candidate_end] == kEndMarker0 && raw_packet[candidate_end + 1] == kEndMarker1) {
+            clean_len -= 4;
+        }
     }
 
     if ((clean_len - kFrameOverhead) % kBytesPerChannel != 0) {

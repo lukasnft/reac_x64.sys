@@ -1,6 +1,37 @@
 @echo off
 setlocal EnableExtensions
 
+where cmake >nul 2>&1
+if %errorLevel% neq 0 (
+    set "CMAKE_BIN_DIR="
+    set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+    if exist "%VSWHERE%" (
+        for /f "usebackq delims=" %%I in (`""%VSWHERE%" -version "[17.0,18.0)" -products * -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath 2>nul"`) do (
+            if exist "%%I\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" (
+                set "CMAKE_BIN_DIR=%%I\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+            )
+        )
+    )
+    if not defined CMAKE_BIN_DIR (
+        for %%E in (Community Professional Enterprise BuildTools Preview) do (
+            if exist "%ProgramFiles%\Microsoft Visual Studio\2022\%%E\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" (
+                set "CMAKE_BIN_DIR=%ProgramFiles%\Microsoft Visual Studio\2022\%%E\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+            )
+        )
+    )
+    if not defined CMAKE_BIN_DIR (
+        if exist "%ProgramFiles%\CMake\bin\cmake.exe" set "CMAKE_BIN_DIR=%ProgramFiles%\CMake\bin"
+    )
+    if defined CMAKE_BIN_DIR (
+        set "PATH=%CMAKE_BIN_DIR%;%PATH%"
+    ) else (
+        echo [ERROR] cmake.exe was not found on PATH or inside Visual Studio 2022.
+        echo Open "Visual Studio Installer" -^> Modify VS 2022 -^> check "Desktop development with C++"
+        echo and ensure "C++ CMake tools for Windows" is selected, or install CMake from https://cmake.org.
+        exit /b 1
+    )
+)
+
 echo Configuring Visual Studio 2022 x64 CMake build...
 cmake -S "%~dp0.." -B "%~dp0..\build" -G "Visual Studio 17 2022" -A x64
 if %errorLevel% neq 0 exit /b %errorLevel%

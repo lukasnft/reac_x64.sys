@@ -109,7 +109,28 @@ std::vector<NetworkAdapterInfo> WpcapApi::EnumerateAdapters(std::string* err_out
     }
 
 #ifdef _WIN32
-    // Cross-reference IP Helper API for Windows friendly adapter names & MAC addresses
+    auto contains_icase = [](const std::string& haystack, const char* needle_cstr) -> bool {
+        if (!needle_cstr || !*needle_cstr) return false;
+        const std::string needle(needle_cstr);
+        if (needle.size() > haystack.size()) return false;
+        for (size_t i = 0; i <= haystack.size() - needle.size(); ++i) {
+            bool match = true;
+            for (size_t j = 0; j < needle.size(); ++j) {
+                char a = haystack[i + j];
+                char b = needle[j];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+
+    // Cross-reference IP Helper API for Windows friendly adapter names, link status & MAC addresses
     ULONG buf_len = 16384;
     std::vector<uint8_t> ip_buf(buf_len);
     auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(ip_buf.data());
@@ -131,7 +152,7 @@ std::vector<NetworkAdapterInfo> WpcapApi::EnumerateAdapters(std::string* err_out
 #ifdef _WIN32
         if (ret == NO_ERROR) {
             for (IP_ADAPTER_ADDRESSES* a = addrs; a != nullptr; a = a->Next) {
-                if (a->AdapterName && info.pcap_name.find(a->AdapterName) != std::string::npos) {
+                if (a->AdapterName && contains_icase(info.pcap_name, a->AdapterName)) {
                     if (a->FriendlyName) {
                         int utf8_len = WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, nullptr, 0, nullptr, nullptr);
                         if (utf8_len > 1) {
@@ -142,6 +163,13 @@ std::vector<NetworkAdapterInfo> WpcapApi::EnumerateAdapters(std::string* err_out
                     if (a->PhysicalAddressLength == 6) {
                         std::memcpy(info.mac, a->PhysicalAddress, 6);
                         info.has_mac = true;
+                    }
+                    info.is_up = (a->OperStatus == IfOperStatusUp);
+                    info.is_ethernet = (a->IfType == IF_TYPE_ETHERNET_CSMACD);
+                    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+                        info.is_loopback = true;
+                    } else if (a->IfType == IF_TYPE_IEEE80211) {
+                        info.is_wireless = true;
                     }
                     break;
                 }

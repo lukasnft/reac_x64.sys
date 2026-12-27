@@ -26,11 +26,45 @@ int64_t GetMonotonicNs() noexcept {
     }();
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    return static_cast<int64_t>((now.QuadPart * 1000000000LL) / freq.QuadPart);
+    const int64_t sec = now.QuadPart / freq.QuadPart;
+    const int64_t rem = now.QuadPart % freq.QuadPart;
+    return sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
 #else
     using namespace std::chrono;
     return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 #endif
+}
+
+bool ContainsAsciiICase(const std::string& haystack, const char* needle) noexcept {
+    if (!needle || !*needle) return false;
+    const size_t nlen = std::strlen(needle);
+    if (nlen > haystack.size()) return false;
+    for (size_t i = 0; i <= haystack.size() - nlen; ++i) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            char a = haystack[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a != b) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool IsLikelyVirtualAdapter(const NetworkAdapterInfo& a) noexcept {
+    const char* patterns[] = {
+        "vethernet", "hyper-v", "vmware", "virtualbox",
+        "tap-windows", "wintun", "wireguard", "bluetooth",
+        "npcap loopback", "wan miniport", "teredo", "isatap"
+    };
+    for (const char* p : patterns) {
+        if (ContainsAsciiICase(a.friendly_name, p) || ContainsAsciiICase(a.description, p)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Built-in lightweight libpcap file reader so --pcap-replay works even without wpcap.dll
@@ -163,6 +197,7 @@ bool ReacNetworkEngine::Start(const DriverConfig& config, BufferReadyCallback on
     frames_since_heartbeat_ = 0;
     frames_since_master_ = 0;
     join_burst_remaining_ = 0;
+    last_pace_code_ns_ = 0;
     cadence_window_start_ns_ = 0;
     cadence_window_frames_ = 0;
     active_sample_rate_.store(config_.preferred_rate, std::memory_order_release);
@@ -196,12 +231,64 @@ bool ReacNetworkEngine::Start(const DriverConfig& config, BufferReadyCallback on
     std::string target_dev = config_.adapter_name;
     auto adapters = wpcap_.EnumerateAdapters(err_out);
     if (target_dev.empty()) {
+        // Rank physical wired Ethernet adapters first so zero-config startup works out of the box.
+        std::vector<const NetworkAdapterInfo*> candidates;
         for (const auto& a : adapters) {
-            if (!a.is_loopback && !a.is_wireless) {
-                target_dev = a.pcap_name;
-                if (a.has_mac) std::memcpy(local_mac_.data(), a.mac, 6);
-                break;
+            if (!a.is_loopback && !a.is_wireless && !a.pcap_name.empty()) {
+                candidates.push_back(&a);
             }
+        }
+        auto rank = [](const NetworkAdapterInfo* a) -> int {
+            int score = 0;
+            if (a->is_up) score += 100;
+            if (a->is_ethernet) score += 50;
+            if (!IsLikelyVirtualAdapter(*a)) score += 25;
+            if (a->has_mac) score += 10;
+            return score;
+        };
+        std::stable_sort(candidates.begin(), candidates.end(), [&](const NetworkAdapterInfo* lhs, const NetworkAdapterInfo* rhs) {
+            return rank(lhs) > rank(rhs);
+        });
+
+        // If multiple active NICs exist (e.g., LAN + dedicated REAC NIC), briefly probe for live 0x8819 traffic.
+        if (candidates.size() > 1) {
+            for (const NetworkAdapterInfo* cand : candidates) {
+                if (!cand->is_up) break;
+                std::string probe_err;
+                PcapHandle* probe_handle = OpenPcapForDevice(cand->pcap_name, true, &probe_err);
+                if (!probe_handle) continue;
+
+                const int64_t deadline = GetMonotonicNs() + 65000000LL; // 65 ms probe window (~240-520 REAC pkts)
+                bool found_reac = false;
+                while (GetMonotonicNs() < deadline) {
+                    PcapPkthdr* hdr = nullptr;
+                    const uint8_t* pkt = nullptr;
+                    const int rc = wpcap_.pcap_next_ex(probe_handle, &hdr, &pkt);
+                    if (rc == 1 && hdr && pkt) {
+                        const DecodedFrameMeta m = ParseFrameHeader(std::span<const uint8_t>(pkt, hdr->caplen));
+                        if (m.valid) {
+                            found_reac = true;
+                            break;
+                        }
+                    } else if (rc < 0) {
+                        break;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                if (found_reac) {
+                    target_dev = cand->pcap_name;
+                    if (cand->has_mac) std::memcpy(local_mac_.data(), cand->mac, 6);
+                    pcap_handle_ = probe_handle;
+                    break;
+                }
+                wpcap_.pcap_close(probe_handle);
+            }
+        }
+
+        if (target_dev.empty() && !candidates.empty()) {
+            target_dev = candidates.front()->pcap_name;
+            if (candidates.front()->has_mac) std::memcpy(local_mac_.data(), candidates.front()->mac, 6);
         }
     } else {
         for (const auto& a : adapters) {
@@ -222,45 +309,68 @@ bool ReacNetworkEngine::Start(const DriverConfig& config, BufferReadyCallback on
         telemetry_->local_mac = local_mac_;
     }
 
-    char errbuf[WpcapApi::kErrBufSize]{};
-    pcap_handle_ = wpcap_.pcap_create(target_dev.c_str(), errbuf);
     if (!pcap_handle_) {
-        if (err_out) *err_out = errbuf;
-        if (telemetry_) telemetry_->engine_running.store(0u, std::memory_order_relaxed);
-        return false;
-    }
-
-    wpcap_.pcap_set_snaplen(pcap_handle_, 2048);
-    wpcap_.pcap_set_promisc(pcap_handle_, 1);
-    wpcap_.pcap_set_timeout(pcap_handle_, 1);
-    wpcap_.pcap_set_buffer_size(pcap_handle_, 4 * 1024 * 1024);
-    if (wpcap_.pcap_set_immediate_mode) {
-        wpcap_.pcap_set_immediate_mode(pcap_handle_, 1);
-    }
-
-    if (wpcap_.pcap_activate(pcap_handle_) < 0) {
-        if (err_out) *err_out = wpcap_.pcap_geterr(pcap_handle_);
-        wpcap_.pcap_close(pcap_handle_);
-        pcap_handle_ = nullptr;
-        if (telemetry_) telemetry_->engine_running.store(0u, std::memory_order_relaxed);
-        return false;
-    }
-
-    if (wpcap_.pcap_setmintocopy) {
-        // Wake thread immediately on every single incoming REAC Ethernet frame (sub-ms latency)
-        wpcap_.pcap_setmintocopy(pcap_handle_, 1);
-    }
-
-    BpfProgram bpf{};
-    if (wpcap_.pcap_compile(pcap_handle_, &bpf, "ether proto 0x8819", 1, WpcapApi::kNetmaskUnknown) == 0) {
-        wpcap_.pcap_setfilter(pcap_handle_, &bpf);
-        wpcap_.pcap_freecode(&bpf);
+        pcap_handle_ = OpenPcapForDevice(target_dev, true, err_out);
+        if (!pcap_handle_) {
+            if (telemetry_) telemetry_->engine_running.store(0u, std::memory_order_relaxed);
+            return false;
+        }
     }
 
     stop_requested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     worker_thread_ = std::thread(&ReacNetworkEngine::NetworkThreadProc, this);
     return true;
+}
+
+PcapHandle* ReacNetworkEngine::OpenPcapForDevice(
+    const std::string& dev_name,
+    bool allow_promisc_fallback,
+    std::string* err_out) {
+    for (int attempt = 0; attempt < (allow_promisc_fallback ? 2 : 1); ++attempt) {
+        const int promisc = (attempt == 0) ? 1 : 0;
+        char errbuf[WpcapApi::kErrBufSize]{};
+        PcapHandle* handle = wpcap_.pcap_create(dev_name.c_str(), errbuf);
+        if (!handle) {
+            if (err_out) *err_out = errbuf;
+            return nullptr;
+        }
+
+        wpcap_.pcap_set_snaplen(handle, 2048);
+        wpcap_.pcap_set_promisc(handle, promisc);
+        wpcap_.pcap_set_timeout(handle, 1);
+        wpcap_.pcap_set_buffer_size(handle, 4 * 1024 * 1024);
+        if (wpcap_.pcap_set_immediate_mode) {
+            wpcap_.pcap_set_immediate_mode(handle, 1);
+        }
+
+        const int act = wpcap_.pcap_activate(handle);
+        if (act < 0) {
+            const char* pcap_err = wpcap_.pcap_geterr ? wpcap_.pcap_geterr(handle) : "";
+            if (err_out) {
+                *err_out = (pcap_err && *pcap_err) ? pcap_err : "pcap_activate failed (check Npcap permissions)";
+            }
+            wpcap_.pcap_close(handle);
+            continue;
+        }
+
+        if (wpcap_.pcap_setmintocopy) {
+            // Wake thread immediately on every single incoming REAC Ethernet frame (sub-ms latency)
+            wpcap_.pcap_setmintocopy(handle, 1);
+        }
+
+        // Accept both untagged 0x8819 frames and 802.1Q VLAN-tagged 0x8819 frames
+        BpfProgram bpf{};
+        if (wpcap_.pcap_compile(handle, &bpf, "ether proto 0x8819 or (vlan and ether proto 0x8819)", 1, WpcapApi::kNetmaskUnknown) == 0) {
+            wpcap_.pcap_setfilter(handle, &bpf);
+            wpcap_.pcap_freecode(&bpf);
+        } else if (wpcap_.pcap_compile(handle, &bpf, "ether proto 0x8819", 1, WpcapApi::kNetmaskUnknown) == 0) {
+            wpcap_.pcap_setfilter(handle, &bpf);
+            wpcap_.pcap_freecode(&bpf);
+        }
+        return handle;
+    }
+    return nullptr;
 }
 
 void ReacNetworkEngine::Stop() {
@@ -296,10 +406,11 @@ void ReacNetworkEngine::ProcessIncomingPacket(const uint8_t* data, uint32_t capl
         return;
     }
 
-    // Determine whether this is a M-5000C Master downstream broadcast (40 ch) or a Slave return
+    // Accept Master downstream broadcasts, MasterAnnounce frames, or frames unicast to us
+    // (excludes unicast upstream return traffic from other Slaves on the fabric)
     const bool is_master_frame = (meta.dst_mac == kBroadcastMac) ||
                                  (meta.frame_type == FrameType::MasterAnnounce) ||
-                                 (meta.num_channels == kMaxChannels);
+                                 (meta.dst_mac == local_mac_);
     if (!is_master_frame) {
         return;
     }
@@ -325,10 +436,13 @@ void ReacNetworkEngine::ProcessIncomingPacket(const uint8_t* data, uint32_t capl
         master_mac_ = meta.announce.master_mac;
         if (telemetry_) telemetry_->master_mac = master_mac_;
         const SampleRate sr = SampleRateFromPaceCode(static_cast<uint8_t>(meta.announce.pace_code));
-        if (sr != SampleRate::Unknown && config_.auto_follow_master_rate) {
-            detected_rate = static_cast<uint32_t>(sr);
-            active_sample_rate_.store(detected_rate, std::memory_order_release);
-            if (telemetry_) telemetry_->active_sample_rate.store(detected_rate, std::memory_order_relaxed);
+        if (sr != SampleRate::Unknown) {
+            last_pace_code_ns_ = now_ns;
+            if (config_.auto_follow_master_rate) {
+                detected_rate = static_cast<uint32_t>(sr);
+                active_sample_rate_.store(detected_rate, std::memory_order_release);
+                if (telemetry_) telemetry_->active_sample_rate.store(detected_rate, std::memory_order_relaxed);
+            }
         }
         if (slave_state_ == SlaveState::Listening) {
             slave_state_ = SlaveState::Joining;
@@ -343,7 +457,7 @@ void ReacNetworkEngine::ProcessIncomingPacket(const uint8_t* data, uint32_t capl
         if (telemetry_) telemetry_->slave_state.store(1u, std::memory_order_relaxed);
     }
 
-    // Measure incoming packet cadence as independent clock-rate verification
+    // Cadence fallback if no authoritative 0xCFEA paceCode has been seen in the last 2.5 seconds
     if (cadence_window_start_ns_ == 0) {
         cadence_window_start_ns_ = now_ns;
         cadence_window_frames_ = 0;
@@ -351,12 +465,16 @@ void ReacNetworkEngine::ProcessIncomingPacket(const uint8_t* data, uint32_t capl
         ++cadence_window_frames_;
         const int64_t elapsed_ns = now_ns - cadence_window_start_ns_;
         if (elapsed_ns >= 250000000LL) { // 250 ms measurement window
-            const double pps = (static_cast<double>(cadence_window_frames_) * 1e9) / static_cast<double>(elapsed_ns);
-            const SampleRate measured = InferSampleRateFromPps(pps);
-            if (measured != SampleRate::Unknown && config_.auto_follow_master_rate) {
-                detected_rate = static_cast<uint32_t>(measured);
-                active_sample_rate_.store(detected_rate, std::memory_order_release);
-                if (telemetry_) telemetry_->active_sample_rate.store(detected_rate, std::memory_order_relaxed);
+            const bool have_fresh_pace_code =
+                (last_pace_code_ns_ != 0) && ((now_ns - last_pace_code_ns_) < 2500000000LL);
+            if (!have_fresh_pace_code && config_.auto_follow_master_rate) {
+                const double pps = (static_cast<double>(cadence_window_frames_) * 1e9) / static_cast<double>(elapsed_ns);
+                const SampleRate measured = InferSampleRateFromPps(pps);
+                if (measured != SampleRate::Unknown) {
+                    detected_rate = static_cast<uint32_t>(measured);
+                    active_sample_rate_.store(detected_rate, std::memory_order_release);
+                    if (telemetry_) telemetry_->active_sample_rate.store(detected_rate, std::memory_order_relaxed);
+                }
             }
             cadence_window_start_ns_ = now_ns;
             cadence_window_frames_ = 0;
@@ -461,14 +579,28 @@ void ReacNetworkEngine::NetworkThreadProc() {
 #endif
         PcapPkthdr* pkt_hdr = nullptr;
         const uint8_t* pkt_data = nullptr;
+        bool had_packet = false;
         while (!stop_requested_.load(std::memory_order_acquire)) {
             const int rc = wpcap_.pcap_next_ex(pcap_handle_, &pkt_hdr, &pkt_data);
             if (rc == 1 && pkt_hdr && pkt_data) {
+                had_packet = true;
                 ProcessIncomingPacket(pkt_data, pkt_hdr->caplen, GetMonotonicNs());
+            } else if (rc == -1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                break;
             } else {
-                break; // 0 = timeout, -1 = err, -2 = breakloop
+                break; // 0 = timeout, -2 = breakloop
             }
         }
+#ifdef _WIN32
+        if (!pcap_ev && !had_packet && !stop_requested_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#else
+        if (!had_packet && !stop_requested_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#endif
     }
 
 #ifdef _WIN32

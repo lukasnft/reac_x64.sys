@@ -54,6 +54,28 @@ void TestFcsResidueAndVlanParsing() {
     assert(meta.num_channels == 40);
     assert(meta.counter == 42);
     assert(meta.frame_type == reac::FrameType::Filler);
+
+    // Test 802.1Q VLAN tag (4 B) + 40ch REAC frame (1492 B) + 4-byte trailing FCS = 1500 B
+    std::array<uint8_t, reac::kFrameBytes40Ch + reac::kVlanTagLen + 4> vlan_fcs_frame{};
+    std::memcpy(vlan_fcs_frame.data(), residue_frame.data(), 12);
+    vlan_fcs_frame[12] = 0x81;
+    vlan_fcs_frame[13] = 0x00;
+    vlan_fcs_frame[14] = 0x00;
+    vlan_fcs_frame[15] = 0x0D; // VLAN 13
+    std::memcpy(vlan_fcs_frame.data() + 16, residue_frame.data() + 12, reac::kFrameBytes40Ch - 12);
+    vlan_fcs_frame[vlan_fcs_frame.size() - 4] = 0x12;
+    vlan_fcs_frame[vlan_fcs_frame.size() - 3] = 0x34;
+    vlan_fcs_frame[vlan_fcs_frame.size() - 2] = 0x56;
+    vlan_fcs_frame[vlan_fcs_frame.size() - 1] = 0x78;
+
+    const auto vlan_meta = reac::ParseFrameHeader(vlan_fcs_frame);
+    assert(vlan_meta.valid);
+    assert(vlan_meta.has_vlan);
+    assert(vlan_meta.l2_offset == 4);
+    assert(vlan_meta.vlan_tci == 13);
+    assert(vlan_meta.clean_length == 1492);
+    assert(vlan_meta.num_channels == 40);
+    assert(vlan_meta.counter == 42);
 }
 
 void TestBraidRoundTripInt32AndInt24() {
